@@ -28,12 +28,12 @@ const POLL_MS = 500
 
 // --- btop-ish palette --------------------------------------------------
 const C = {
-  bg: '#0d1117',
-  panel: '#161b22',
-  border: '#30363d',
-  text: '#c9d1d9',
-  dim: '#8b949e',
-  track: '#21262d',
+  bg: 'transparent',
+  panel: 'rgba(127,127,127,0.12)',
+  border: 'rgba(127,127,127,0.35)',
+  text: 'inherit',
+  dim: 'rgba(127,127,127,0.95)',
+  track: 'rgba(127,127,127,0.25)',
   ok: '#3fb950',
   warn: '#d29922',
   bad: '#f85149',
