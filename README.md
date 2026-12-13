@@ -32,7 +32,7 @@ No restart needed (the web profile reloads live). Reload the browser tab: CPU an
 
 - **CPU** — overall utilisation, a live 60s sparkline, highest temperature reading, and per-core load (every physical core, any count) — with per-thermal-zone detail when there's more than one sensor
 - **Memory** — used / available / total with utilisation %
-- **GPUs** — one card each: name, temperature, utilisation, power draw, and VRAM (used / total) — plus your own **nickname** per card ("top PCIe slot", "render card", …), click the `+ rename` chip to set it; nicknames persist in your browser and show up in the mini widget's tooltip too
+- **GPUs** — one card each: name, temperature, utilisation, power draw, and VRAM (used / total). Each card's title is renameable — click it to give the GPU your own nickname ("top PCIe slot", "render card", …); it persists in your browser and shows up in the mini widget's tooltip too. The hardware name stays visible on the right.
 
 Data is sampled host-side on every poll (~0.5 s) and rendered live.
 
