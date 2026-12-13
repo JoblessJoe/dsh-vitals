@@ -11,7 +11,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { cpus, freemem, totalmem } from 'node:os'
 import type { ServerResponse } from 'node:http'
-import { NVIDIA_SMI, parseIoreg, parseVmStat, run, windowsTemps } from './platform'
+import { NVIDIA_SMI, parseIoreg, parseStat, parseVmStat, pct, run, windowsTemps, type StatSample } from './platform'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only imports carry the webServer Context merge; erased at build.
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -38,27 +38,7 @@ export interface HwData {
 }
 
 // --- /proc parsing -----------------------------------------------------
-// A /proc/stat "cpu" line: cpu user nice system idle iowait irq softirq steal ...
-// Jiffies are already absolute since boot; load = 1 - dIdle/dTotal across all fields.
-interface StatSample { cores: number[][] } // [core][user,nice,system,idle,iowait,irq,softirq,steal]
-
-function parseStat(raw: string): StatSample {
-  const cores: number[][] = []
-  for (const line of raw.split('\n')) {
-    if (!line.startsWith('cpu')) break
-    const f = line.trim().split(/\s+/).slice(1).map(Number)
-    if (f.some(Number.isNaN)) continue
-    cores.push(f)
-  }
-  return { cores }
-}
-
-function pct(prev: number[], now: number[]): number {
-  const dTotal = now.reduce((a, b, i) => a + (b - (prev[i] ?? b)), 0)
-  const idle = (now[3] ?? 0) - (prev[3] ?? now[3] ?? 0)
-  if (dTotal <= 0) return 0
-  return Math.max(0, Math.min(100, (1 - idle / dTotal) * 100))
-}
+// parseStat/pct live in ./platform (pure, unit-tested).
 
 let prevStat: StatSample | null = null
 let prevCpuTimes: { total: number[]; idle: number[] } | null = null
@@ -92,6 +72,9 @@ function corePct(prev: number[] | undefined, now: number[]): number {
 function sampleCpu(): CpuStat {
   try {
     const now = parseStat(readFileSync('/proc/stat', 'utf8'))
+    // Readable /proc/stat with no cpu lines (odd kernel/container setup) would
+    // silently yield nothing — fall through to the node:os path instead.
+    if (now.cores.length === 0) throw new Error('empty /proc/stat')
     const total = pct(prevStat?.cores[0] ?? now.cores[0], now.cores[0])
     const cores = now.cores.slice(1).map((c, i) => pct(prevStat?.cores[i + 1] ?? c, c))
     prevStat = now
@@ -120,7 +103,10 @@ async function sampleMem(): Promise<MemStat> {
       if (m) g[m[1]] = Number(m[2])
     }
     totalKb = g.MemTotal ?? null
-    availKb = g.MemAvailable ?? (g.MemFree ?? 0) + (g.Buffers ?? 0) + (g.Cached ?? 0)
+    // MemAvailable is the right figure; the fallback is the classic free+buffers+cached
+    // estimate — but only when MemFree is actually present (a missing MemAvailable
+    // with missing MemFree would otherwise report avail=0, i.e. 100% used).
+    availKb = g.MemAvailable ?? (g.MemFree != null ? g.MemFree + (g.Buffers ?? 0) + (g.Cached ?? 0) : null)
   } catch {
     // Windows' freemem() is already "available"; macOS needs vm_stat (see platform.ts).
     const mac = process.platform === 'darwin' ? parseVmStat((await run('vm_stat', [])) ?? '') : null
@@ -167,7 +153,10 @@ const SMI_ARGS = [
 let smiPath: string | null = null // the candidate that last worked
 
 async function nvidiaSmi(): Promise<string | null> {
-  for (const cmd of smiPath ? [smiPath] : NVIDIA_SMI) {
+  // Prefer the candidate that last worked, but still fall through to the rest
+  // if it died (driver update, PATH change) instead of latching onto a dead path.
+  const candidates = smiPath ? [smiPath, ...NVIDIA_SMI.filter(c => c !== smiPath)] : NVIDIA_SMI
+  for (const cmd of candidates) {
     const out = await run(cmd, SMI_ARGS, 800)
     if (out !== null) { smiPath = cmd; return out.trim() }
   }
@@ -226,12 +215,18 @@ async function sample(): Promise<HwData> {
 
 // Every open view polls every 0.5 s (the header widget in each mounted
 // session plus the Hardware tab). Share one in-flight/recent sample so N
-// viewers cost one read and the CPU deltas span a real interval.
+// viewers cost one read and the CPU deltas span a real interval. The in-flight
+// promise is served to everyone until it settles AND the TTL has passed since
+// it settled — a slow sample (nvidia-smi can take up to its 800 ms timeout)
+// must not spawn a second overlapping sampler.
 const SAMPLE_TTL_MS = 400
-let last: { at: number; data: Promise<HwData> } | null = null
+let last: { at: number; data: Promise<HwData>; done: boolean } | null = null
 function sharedSample(): Promise<HwData> {
-  if (!last || Date.now() - last.at > SAMPLE_TTL_MS) last = { at: Date.now(), data: sample() }
-  return last.data
+  if (last && (!last.done || Date.now() - last.at <= SAMPLE_TTL_MS)) return last.data
+  const entry: { at: number; data: Promise<HwData>; done: boolean } = { at: Date.now(), data: null as unknown as Promise<HwData>, done: false }
+  entry.data = sample().finally(() => { entry.done = true; entry.at = Date.now() })
+  last = entry
+  return entry.data
 }
 
 // --- HTTP wiring -------------------------------------------------------
@@ -255,8 +250,9 @@ export function apply(ctx: Context, _config?: unknown): void {
       handler: async (req, res) => {
         if (req.headers['sec-fetch-site'] === 'cross-site') { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
         if (req.method !== 'GET' && req.method !== 'HEAD') { send(res, 405, JSON.stringify({ ok: false, error: 'method not allowed' })); return }
-        const data = await sharedSample()
-        send(res, 200, JSON.stringify(data))
+        const data = JSON.stringify(await sharedSample())
+        if (req.method === 'HEAD') { send(res, 200, ''); return } // headers only, no body
+        send(res, 200, data)
       },
     })
     return () => { dispose() }
