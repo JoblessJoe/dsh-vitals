@@ -58,7 +58,7 @@ export function HeaderVitals({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
   const names = useGpuNames()
   if (!data) return null
 
-  const cpuPct = history.at(-1) ?? 0
+  const cpuPct = history.length ? history[history.length - 1]! : 0
   const multi = data.gpus.length > 1
   const tip = [
     `CPU ${Math.round(cpuPct)}%${data.temp.overall == null ? '' : ` · ${Math.round(data.temp.overall)}°C`}`,

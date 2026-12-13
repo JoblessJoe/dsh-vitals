@@ -48,7 +48,7 @@ function subscribe(cb: () => void): () => void {
 
 /** Name for a GPU index, or undefined when unnamed. */
 export function useGpuNames(): GpuNames {
-  return useSyncExternalStore(subscribe, () => names)
+  return useSyncExternalStore(subscribe, () => names, () => names)
 }
 
 /** Set (non-empty) or remove (empty/whitespace) one GPU's nickname. */

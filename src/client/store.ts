@@ -83,5 +83,7 @@ export function retryHardware(): void { void poll() }
 
 /** Live hardware state, shared by every mounted view. */
 export function useHardwareData(): HardwareState {
-  return useSyncExternalStore(subscribe, () => state)
+  // Third arg = server snapshot: identical here, but required by
+  // useSyncExternalStore if this bundle is ever rendered server-side.
+  return useSyncExternalStore(subscribe, () => state, () => state)
 }

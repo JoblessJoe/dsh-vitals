@@ -137,15 +137,21 @@ const SMI_ARGS = [
   '--format=csv,noheader,nounits',
 ]
 let smiPath: string | null = null // the candidate that last worked
+// Negative cache: on machines without nvidia-smi every poll would spawn a
+// process that fails instantly (ENOENT). After a failure, skip the probe for
+// this long — GPU stats appear within 30 s of a driver install instead.
+let smiFailedUntil = 0
 
 async function nvidiaSmi(): Promise<string | null> {
+  if (Date.now() < smiFailedUntil) return null
   // Prefer the candidate that last worked, but still fall through to the rest
   // if it died (driver update, PATH change) instead of latching onto a dead path.
   const candidates = smiPath ? [smiPath, ...NVIDIA_SMI.filter(c => c !== smiPath)] : NVIDIA_SMI
   for (const cmd of candidates) {
     const out = await run(cmd, SMI_ARGS, 800)
-    if (out !== null) { smiPath = cmd; return out.trim() }
+    if (out !== null) { smiPath = cmd; smiFailedUntil = 0; return out.trim() }
   }
+  smiFailedUntil = Date.now() + 30_000
   return null
 }
 
@@ -338,9 +344,17 @@ export function apply(ctx: Context, config?: VitalsConfig): void {
       handler: async (req, res) => {
         if (req.headers['sec-fetch-site'] === 'cross-site' || !hostAllowed(req, allowedHosts)) { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
         if (req.method !== 'GET' && req.method !== 'HEAD') { send(res, 405, JSON.stringify({ ok: false, error: 'method not allowed' })); return }
-        const data = JSON.stringify(await sharedSample())
+        let body: string
+        try {
+          body = JSON.stringify(await sharedSample())
+        } catch (e) {
+          // sample() guards every subsystem, but a rejection must still answer
+          // the request — an unanswered async handler would hang the connection.
+          send(res, 500, JSON.stringify({ ok: false, error: (e as Error).message }))
+          return
+        }
         if (req.method === 'HEAD') { send(res, 200, ''); return } // headers only, no body
-        send(res, 200, data)
+        send(res, 200, body)
       },
     })
     return () => { dispose() }
