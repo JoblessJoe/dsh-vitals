@@ -54,9 +54,11 @@ const S: Record<string, CSSProperties> = {
   grid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 12px' },
   chip: { display: 'inline-block', minWidth: 18, textAlign: 'right', color: C.dim, fontSize: 11 },
   nickBtn: {
-    background: 'transparent', border: `1px solid ${C.border}`, borderRadius: 6,
-    color: C.accent, fontSize: 11, padding: '1px 8px', cursor: 'pointer',
-    fontFamily: 'inherit', maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+    display: 'inline-flex', alignItems: 'baseline', gap: 0,
+    background: 'transparent', border: 'none', borderRadius: 6, padding: '1px 4px',
+    color: C.text, cursor: 'text', fontFamily: 'inherit',
+    fontSize: 11, fontWeight: 700, letterSpacing: 1.2, textTransform: 'uppercase',
+    maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
   },
   nickInput: {
     background: C.panel, border: `1px solid ${C.accent}`, borderRadius: 6,
@@ -124,47 +126,56 @@ function CoreBar({ idx, v }: { idx: number; v: number }): ReactNode {
   )
 }
 
-/** Click-to-rename chip for one GPU's nickname; Enter/blur saves, Esc cancels. */
+/**
+ * The GPU card's title IS the editable label: shows the user's nickname when
+ * set, otherwise "GPU N". Click (or hover the pencil) to rename inline;
+ * Enter/blur saves, Esc cancels. The hardware name stays visible on the right
+ * of the header row, so identity is never ambiguous.
+ */
 function GpuNickname({ g, t }: { g: GpuStat; t: TranslateNS<'hardwareMonitor'> }): ReactNode {
   const names = useGpuNames()
   const name = names[String(g.index)]
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
+  const [hover, setHover] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => { if (editing) inputRef.current?.focus() }, [editing])
 
   const save = (): void => { setGpuName(g.index, draft); setEditing(false) }
-  const cancel = (): void => { setEditing(false) }
 
-  if (!editing) {
+  if (editing) {
     return (
-      <button
-        type="button"
-        style={S.nickBtn}
-        title={name ?? t('gpu.rename')}
-        aria-label={`${t('gpu.rename')}: GPU ${g.index}${name ? ` (${name})` : ''}`}
-        onClick={() => { setDraft(name ?? ''); setEditing(true) }}
-      >
-        {name ?? `+ ${t('gpu.rename')}`}
-      </button>
+      <input
+        ref={inputRef}
+        style={S.nickInput}
+        value={draft}
+        maxLength={40}
+        placeholder={`GPU ${g.index}`}
+        aria-label={`${t('gpu.rename')}: GPU ${g.index}`}
+        onChange={e => setDraft(e.target.value)}
+        onBlur={save}
+        onKeyDown={e => {
+          if (e.key === 'Enter') save()
+          if (e.key === 'Escape') setEditing(false)
+        }}
+      />
     )
   }
   return (
-    <input
-      ref={inputRef}
-      style={S.nickInput}
-      value={draft}
-      maxLength={40}
-      placeholder={t('gpu.rename')}
-      aria-label={`${t('gpu.rename')}: GPU ${g.index}`}
-      onChange={e => setDraft(e.target.value)}
-      onBlur={save}
-      onKeyDown={e => {
-        if (e.key === 'Enter') save()
-        if (e.key === 'Escape') cancel()
-      }}
-    />
+    <button
+      type="button"
+      style={S.nickBtn}
+      title={`${name ?? `GPU ${g.index}`} — ${t('gpu.rename')}`}
+      aria-label={`${t('gpu.rename')}: GPU ${g.index}${name ? ` (${name})` : ''}`}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onClick={() => { setDraft(name ?? ''); setEditing(true) }}
+    >
+      <span>{name ?? `GPU ${g.index}`}</span>
+      {name != null && <span style={{ marginLeft: 6, fontWeight: 400, opacity: 0.55, fontSize: 10, letterSpacing: 0 }}>GPU {g.index}</span>}
+      <span style={{ marginLeft: 6, opacity: hover ? 1 : 0.45, fontSize: 10 }} aria-hidden="true">✎</span>
+    </button>
   )
 }
 
@@ -174,7 +185,6 @@ function GpuBox({ g, t }: { g: GpuStat; t: TranslateNS<'hardwareMonitor'> }): Re
     <div style={S.box}>
       <div style={S.head}>
         <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
-          <span style={S.title}>{`GPU ${g.index}`}</span>
           <GpuNickname g={g} t={t} />
         </span>
         <span style={{ ...S.dim, ...S.model }} title={g.name}>{g.name}</span>
