@@ -117,6 +117,77 @@ export function pct(prev: number[], now: number[]): number {
   return Math.max(0, Math.min(100, (1 - idle / dTotal) * 100))
 }
 
+// --- AMD GPUs (Linux sysfs, amdgpu driver) ------------------------------
+// No AMD equivalent of nvidia-smi that is guaranteed installed; the amdgpu
+// driver's sysfs nodes are, though (same ones `radeontop`/btop read):
+//   gpu_busy_percent, mem_info_vram_used/_total (bytes),
+//   hwmon/temp*_input (millidegrees C), power1_average / current_power1 (µW).
+// The host half gathers the raw file contents; parsing lives here so tests can
+// run it on Linux boxes without AMD hardware.
+
+export interface AmdSysfsRaw {
+  busy: string | null       // gpu_busy_percent
+  used: string | null       // mem_info_vram_used, bytes
+  total: string | null      // mem_info_vram_total, bytes
+  temps: string[]           // hwmon/temp*_input, millidegrees C
+  power: string | null      // current_power1 ?? power1_average, µW
+}
+
+export interface AmdFigures {
+  util: number | null; memUsedMb: number | null; memTotalMb: number | null
+  temp: number | null; powerW: number | null
+}
+
+/** Parse raw amdgpu sysfs readings into wire figures; missing nodes → null. */
+export function parseAmdSysfs(raw: AmdSysfsRaw): AmdFigures {
+  const num = (s: string | null): number | null => {
+    if (s == null) return null
+    const n = Number(s.trim())
+    return Number.isFinite(n) ? n : null
+  }
+  const busy = num(raw.busy)
+  const used = num(raw.used)
+  const total = num(raw.total)
+  // Several sensors per card (edge/junction/mem); the hottest is the one users
+  // mean by "GPU temp". Sanity range like the thermal-zone reader: 0-200°C.
+  let temp: number | null = null
+  for (const s of raw.temps) {
+    const c = num(s)
+    if (c == null) continue
+    const deg = c / 1000
+    if (deg >= 0 && deg <= 200 && (temp == null || deg > temp)) temp = deg
+  }
+  const uw = num(raw.power)
+  return {
+    util: busy != null && busy >= 0 && busy <= 100 ? busy : null,
+    memUsedMb: used != null && used >= 0 ? Math.round(used / 1024 / 1024) : null,
+    memTotalMb: total != null && total > 0 ? Math.round(total / 1024 / 1024) : null,
+    temp: temp != null ? Math.round(temp * 10) / 10 : null,
+    powerW: uw != null && uw >= 0 ? Math.round((uw / 1_000_000) * 10) / 10 : null,
+  }
+}
+
+/**
+ * Model name for one PCI device from `lspci -nn` output, or null. Lines look
+ * like:
+ *   01:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc.
+ *   [AMD/ATI] Navi 21 [Radeon RX 6800/6800 XT / 6900 XTX] [1002:73bf]
+ * `pciAddr` may carry the domain prefix (0000:01:00.0) or not.
+ */
+export function parseLspciName(out: string, pciAddr: string): string | null {
+  const short = pciAddr.replace(/^[0-9a-fA-F]{4}:/, '')
+  for (const line of out.split('\n')) {
+    if (!line.startsWith(`${short} `)) continue
+    const start = line.indexOf(']: ')
+    if (start < 0) continue
+    let name = line.slice(start + 3)
+    const tail = name.lastIndexOf(' [') // strip the trailing [vendor:device] id
+    if (tail > 0) name = name.slice(0, tail)
+    return name.trim() || null
+  }
+  return null
+}
+
 // --- nvidia-smi location -----------------------------------------------
 /** Where to look for nvidia-smi: PATH first, then the classic Windows install dir. */
 export const NVIDIA_SMI = process.platform === 'win32'

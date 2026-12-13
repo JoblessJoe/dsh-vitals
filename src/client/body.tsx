@@ -1,30 +1,22 @@
 // The `hardware` tab body: a btop-style live panel.
 //
-// Polls the host route (~1s) and draws rounded, bordered boxes for CPU (overall
-// + per-core + sparkline), DRAM, CPU temperatures, and one box per GPU (temp /
-// load / power / VRAM). All styling is inline (no CSS pipeline) so the package
-// ships as a single client bundle with no assets.
+// Draws rounded, bordered boxes for CPU (overall + per-core + sparkline), DRAM,
+// CPU temperatures, and one box per GPU (temp / load / power / VRAM), with
+// user-given nicknames per GPU. Polling + smoothing live in ./store (shared
+// with the header widget); nicknames in ./names. All styling is inline (no CSS
+// pipeline) so the package ships as a single client bundle with no assets.
 
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode, CSSProperties } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
+import type { GpuStat, HwData } from '../wire'
+import { useHardwareData, retryHardware } from './store'
+import { useGpuNames, setGpuName } from './names'
 
-export interface HwCpu { total: number; cores: number[]; model: string | null }
-export interface HwMem { totalKb: number; availKb: number; usedKb: number; usedPct: number }
-export interface HwTemp { overall: number | null; zones: { name: string; temp: number }[] }
-export interface HwGpu {
-  index: number; name: string; temp: number | null; util: number | null
-  powerW: number | null; memUsedMb: number | null; memTotalMb: number | null
-}
-export interface HwData {
-  ok: true; ts: number; cpu: HwCpu; mem: HwMem; temp: HwTemp
-  gpus: HwGpu[]; gpuError: string | null; errors: string[]
-}
+export type { HwData }
 
-const DATA_URL = '/plugins/dsh-vitals/data'
 const HISTORY = 120
-const POLL_MS = 500
 
 // --- btop-ish palette --------------------------------------------------
 const C = {
@@ -52,7 +44,7 @@ const S: Record<string, CSSProperties> = {
     background: C.panel, border: `1px solid ${C.border}`, borderRadius: 8,
     padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8,
   },
-  head: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' },
+  head: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 },
   title: { fontSize: 11, fontWeight: 700, letterSpacing: 1.2, textTransform: 'uppercase', color: C.dim },
   big: { fontSize: 26, fontWeight: 700, lineHeight: 1 },
   row: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 },
@@ -61,6 +53,17 @@ const S: Record<string, CSSProperties> = {
   fill: { height: '100%', borderRadius: 4, transition: 'width 0.3s ease' },
   grid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 12px' },
   chip: { display: 'inline-block', minWidth: 18, textAlign: 'right', color: C.dim, fontSize: 11 },
+  nickBtn: {
+    background: 'transparent', border: `1px solid ${C.border}`, borderRadius: 6,
+    color: C.accent, fontSize: 11, padding: '1px 8px', cursor: 'pointer',
+    fontFamily: 'inherit', maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+  },
+  nickInput: {
+    background: C.panel, border: `1px solid ${C.accent}`, borderRadius: 6,
+    color: C.text, fontSize: 11, padding: '1px 8px', width: 160,
+    fontFamily: 'inherit', outline: 'none',
+  },
+  model: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
 }
 
 function barColor(pct: number): string {
@@ -121,13 +124,60 @@ function CoreBar({ idx, v }: { idx: number; v: number }): ReactNode {
   )
 }
 
-function GpuBox({ g, t }: { g: HwGpu; t: TranslateNS<'hardwareMonitor'> }): ReactNode {
+/** Click-to-rename chip for one GPU's nickname; Enter/blur saves, Esc cancels. */
+function GpuNickname({ g, t }: { g: GpuStat; t: TranslateNS<'hardwareMonitor'> }): ReactNode {
+  const names = useGpuNames()
+  const name = names[String(g.index)]
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => { if (editing) inputRef.current?.focus() }, [editing])
+
+  const save = (): void => { setGpuName(g.index, draft); setEditing(false) }
+  const cancel = (): void => { setEditing(false) }
+
+  if (!editing) {
+    return (
+      <button
+        type="button"
+        style={S.nickBtn}
+        title={name ?? t('gpu.rename')}
+        aria-label={`${t('gpu.rename')}: GPU ${g.index}${name ? ` (${name})` : ''}`}
+        onClick={() => { setDraft(name ?? ''); setEditing(true) }}
+      >
+        {name ?? `+ ${t('gpu.rename')}`}
+      </button>
+    )
+  }
+  return (
+    <input
+      ref={inputRef}
+      style={S.nickInput}
+      value={draft}
+      maxLength={40}
+      placeholder={t('gpu.rename')}
+      aria-label={`${t('gpu.rename')}: GPU ${g.index}`}
+      onChange={e => setDraft(e.target.value)}
+      onBlur={save}
+      onKeyDown={e => {
+        if (e.key === 'Enter') save()
+        if (e.key === 'Escape') cancel()
+      }}
+    />
+  )
+}
+
+function GpuBox({ g, t }: { g: GpuStat; t: TranslateNS<'hardwareMonitor'> }): ReactNode {
   const memPct = g.memTotalMb && g.memUsedMb != null ? (g.memUsedMb / g.memTotalMb) * 100 : 0
   return (
     <div style={S.box}>
       <div style={S.head}>
-        <span style={S.title}>{`GPU ${g.index}`}</span>
-        <span style={S.dim}>{g.name}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
+          <span style={S.title}>{`GPU ${g.index}`}</span>
+          <GpuNickname g={g} t={t} />
+        </span>
+        <span style={{ ...S.dim, ...S.model }} title={g.name}>{g.name}</span>
       </div>
       <div style={S.row}>
         <span style={S.dim}>{t('gpu.temp')}</span>
@@ -151,62 +201,8 @@ function GpuBox({ g, t }: { g: HwGpu; t: TranslateNS<'hardwareMonitor'> }): Reac
   )
 }
 
-// A raw 0.5s sample swings a lot (single-core bursts, scheduler noise); average
-// the last ~10s of samples so the headline number and per-core bars settle
-// instead of jumping every poll. The sparkline plots this same smoothed series.
-const AVG_SAMPLES = Math.round(10_000 / POLL_MS)
-const avg = (xs: readonly number[]): number => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0
-
-/** Polls the host route at POLL_MS, smooths CPU total + per-core over the last ~10s. Shared by every view. */
-export function useHardwareData(): {
-  data: HwData | null; err: string | null; retry: () => void
-  history: number[]; cpuPct: number; corePcts: number[]
-} {
-  const [data, setData] = useState<HwData | null>(null)
-  const [err, setErr] = useState<string | null>(null)
-  const [tick, setTick] = useState(0)
-  const totalHistRef = useRef<number[]>([])
-  const smoothedHistRef = useRef<number[]>([])
-  const coreHistRef = useRef<number[][]>([])
-  const [corePcts, setCorePcts] = useState<number[]>([])
-
-  useEffect(() => {
-    let alive = true
-    const load = async () => {
-      try {
-        const res = await fetch(DATA_URL, { headers: { accept: 'application/json' } })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const json = (await res.json()) as HwData
-        if (!alive) return
-
-        totalHistRef.current = [...totalHistRef.current.slice(-(HISTORY - 1)), json.cpu.total]
-        const smoothedTotal = avg(totalHistRef.current.slice(-AVG_SAMPLES))
-        smoothedHistRef.current = [...smoothedHistRef.current.slice(-(HISTORY - 1)), smoothedTotal]
-
-        coreHistRef.current = [...coreHistRef.current.slice(-(AVG_SAMPLES - 1)), json.cpu.cores]
-        setCorePcts(json.cpu.cores.map((_, i) => avg(coreHistRef.current.map(snap => snap[i] ?? 0))))
-
-        setData(json)
-        setErr(null)
-      } catch (e) {
-        if (alive) setErr((e as Error).message)
-      }
-    }
-    load()
-    const id = setInterval(load, POLL_MS)
-    return () => { alive = false; clearInterval(id) }
-  }, [tick])
-
-  return {
-    data, err, retry: () => setTick(x => x + 1),
-    history: smoothedHistRef.current,
-    cpuPct: smoothedHistRef.current.at(-1) ?? 0,
-    corePcts,
-  }
-}
-
 export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
-  const { data, err, retry, history, cpuPct, corePcts } = useHardwareData()
+  const { data, err, history, corePcts } = useHardwareData()
 
   if (err && !data) {
     return (
@@ -215,7 +211,7 @@ export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
           <span style={S.dim}>{t('error')}：{err}</span>
           <button
             style={{ alignSelf: 'flex-start', background: C.track, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '4px 10px', cursor: 'pointer' }}
-            onClick={retry}
+            onClick={retryHardware}
           >
             {t('retry')}
           </button>
@@ -234,6 +230,7 @@ export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
     ...(data.gpuError ? [data.gpuError] : []),
     ...data.errors,
   ]
+  const cpuPct = history.at(-1) ?? 0
   return (
     <div style={S.root}>
       {err && (
@@ -250,7 +247,7 @@ export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
       <div style={S.box}>
         <div style={S.head}>
           <span style={S.title}>{t('section.cpu')}</span>
-          <span style={S.dim}>{cpu.model ?? ''}</span>
+          <span style={{ ...S.dim, ...S.model }}>{cpu.model ?? ''}</span>
         </div>
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-end' }}>
           <div>
