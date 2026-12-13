@@ -240,7 +240,7 @@ export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
     ...(data.gpuError ? [data.gpuError] : []),
     ...data.errors,
   ]
-  const cpuPct = history.at(-1) ?? 0
+  const cpuPct = history.length ? history[history.length - 1]! : 0
   return (
     <div style={S.root}>
       {err && (

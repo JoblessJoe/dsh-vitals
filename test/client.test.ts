@@ -245,6 +245,57 @@ function findView(h: Harness, slot: string): Captured {
 }
 
 // ============================================================================
+// 2b. Corrupted localStorage → boots clean, rename still works afterwards
+// ============================================================================
+{
+  const h = await boot()
+  h.window.localStorage.setItem('dsh-vitals.gpu-names', '{{{ not json')
+  h.reload()
+  const el = await h.render(findView(h, 'conversation.view'))
+  await h.act(async () => { await settle() })
+  const btns = el.querySelectorAll<HTMLButtonElement>(`button[aria-label^="${h.t('gpu.rename')}: "]`)
+  assert.equal(btns.length, 2, 'renders despite corrupted storage')
+  assert.match(btns[0]!.textContent ?? '', /GPU 0/)
+  // rename works on top of the recovered state
+  await h.act(async () => { btns[0]!.click() })
+  const input = el.querySelector<HTMLInputElement>(`input[aria-label^="${h.t('gpu.rename')}: "]`)!
+  const setValue = Object.getOwnPropertyDescriptor(h.window.HTMLInputElement.prototype, 'value')!.set!
+  setValue.call(input, 'fixed')
+  input.dispatchEvent(new h.window.Event('input', { bubbles: true }))
+  await h.act(async () => {})
+  input.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  await h.act(async () => {})
+  assert.equal(JSON.parse(h.window.localStorage.getItem('dsh-vitals.gpu-names') ?? '{}')['0'], 'fixed')
+  h.unmountAll()
+}
+
+// ============================================================================
+// 2c. Emptying a nickname removes it (title falls back to GPU N, key deleted)
+// ============================================================================
+{
+  const h = await boot()
+  h.reload({ '0': 'temp name' })
+  const el = await h.render(findView(h, 'conversation.view'))
+  await h.act(async () => { await settle() })
+  let btns = el.querySelectorAll<HTMLButtonElement>(`button[aria-label^="${h.t('gpu.rename')}: "]`)
+  assert.match(btns[0]!.textContent ?? '', /temp name/i)
+  await h.act(async () => { btns[0]!.click() })
+  const input = el.querySelector<HTMLInputElement>(`input[aria-label^="${h.t('gpu.rename')}: "]`)!
+  const setValue = Object.getOwnPropertyDescriptor(h.window.HTMLInputElement.prototype, 'value')!.set!
+  setValue.call(input, '   ') // whitespace only → removal
+  input.dispatchEvent(new h.window.Event('input', { bubbles: true }))
+  await h.act(async () => {})
+  input.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  await h.act(async () => {})
+  btns = el.querySelectorAll<HTMLButtonElement>(`button[aria-label^="${h.t('gpu.rename')}: "]`)
+  assert.match(btns[0]!.textContent ?? '', /GPU 0/, 'title falls back to GPU 0')
+  assert.doesNotMatch(btns[0]!.textContent ?? '', /temp name/i)
+  const stored = JSON.parse(h.window.localStorage.getItem('dsh-vitals.gpu-names') ?? '{}')
+  assert.equal(stored['0'], undefined, 'key removed from storage')
+  h.unmountAll()
+}
+
+// ============================================================================
 // 3. gpuError + errors surface; stale banner on fetch failure
 // ============================================================================
 {
@@ -260,6 +311,24 @@ function findView(h: Harness, slot: string): Captured {
   await h.act(async () => { await settle(600) })
   assert.match(el.textContent ?? '', /读取失败|read failed/, 'stale/error banner over old data')
   assert.match(el.textContent ?? '', /Test CPU 9000/, 'last data still rendered')
+  h.unmountAll()
+}
+
+// ============================================================================
+// 3b. Recovery: once the fetch works again, the stale banner clears itself
+// ============================================================================
+{
+  const h = await boot()
+  const el = await h.render(findView(h, 'conversation.view'))
+  await h.act(async () => { await settle() })
+  h.setResponse({ throw: new Error('network down') })
+  await h.act(async () => { await settle(600) })
+  assert.match(el.textContent ?? '', /显示上次数据|showing last data/, 'stale banner appears')
+  h.setResponse({ ok: true, status: 200, json: fakeData() })
+  await h.act(async () => { await settle(600) })
+  const text = el.textContent ?? ''
+  assert.doesNotMatch(text, /显示上次数据|showing last data/, 'banner clears on recovery')
+  assert.match(text, /Test CPU 9000/, 'fresh data rendered after recovery')
   h.unmountAll()
 }
 
