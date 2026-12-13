@@ -1,47 +1,33 @@
 // dsh-vitals — host half.
 //
 // Registers a GET-only route on the dsh web server that reports live hardware
-// load, polled by the client tab at ~1s. Reads /proc and /sys (no privileged
-// access) and, when present, `nvidia-smi` for per-GPU figures. The CPU sampler
-// keeps the previous /proc/stat sample in memory so each poll returns deltas.
-// macOS and Windows go through node:os plus the readers in ./platform.
+// load, polled by the client views (shared store, see src/client/store.ts).
+// Reads /proc and /sys (no privileged access) and, when present, `nvidia-smi`
+// or the amdgpu sysfs nodes for per-GPU figures. The CPU sampler keeps the
+// previous /proc/stat sample in memory so each poll returns deltas. macOS and
+// Windows go through node:os plus the readers in ./platform.
 //
 // This file only touches the ctx API + Node builtins — no dsh runtime packages.
 
-import { readdirSync, readFileSync } from 'node:fs'
+import { readlinkSync, readdirSync, readFileSync } from 'node:fs'
 import { cpus, freemem, totalmem } from 'node:os'
-import type { ServerResponse } from 'node:http'
-import { NVIDIA_SMI, parseIoreg, parseStat, parseVmStat, pct, run, windowsTemps, type StatSample } from './platform'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { NVIDIA_SMI, parseAmdSysfs, parseIoreg, parseLspciName, parseStat, parseVmStat, pct, run, windowsTemps, type StatSample } from './platform'
+import type { CpuStat, GpuStat, HwData, MemStat, TempStat } from './wire'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only imports carry the webServer Context merge; erased at build.
 import type {} from '@deepseek-ai/dsh-host-webserver'
 
 export const inject = ['webServer']
 
-// --- wire types (mirrored by the client) -------------------------------
-export interface CpuStat { total: number; cores: number[]; model: string | null }
-export interface MemStat { totalKb: number; availKb: number; usedKb: number; usedPct: number }
-export interface TempStat { overall: number | null; zones: { name: string; temp: number }[] }
-export interface GpuStat {
-  index: number; name: string; temp: number | null; util: number | null
-  powerW: number | null; memUsedMb: number | null; memTotalMb: number | null
-}
-export interface HwData {
-  ok: true
-  ts: number
-  cpu: CpuStat
-  mem: MemStat
-  temp: TempStat
-  gpus: GpuStat[]
-  gpuError: string | null
-  errors: string[]
-}
+// Wire types live in ./wire (shared with the client so they cannot drift).
+export type { CpuStat, GpuStat, HwData, MemStat, TempStat } from './wire'
 
 // --- /proc parsing -----------------------------------------------------
 // parseStat/pct live in ./platform (pure, unit-tested).
 
 let prevStat: StatSample | null = null
-let prevCpuTimes: { total: number[]; idle: number[] } | null = null
+let prevCpuTimes: { total: number[][]; idle: number[] } | null = null
 let cpuModel: string | null = null
 
 /** CPU model string; Linux /proc/cpuinfo, else node:os. */
@@ -167,29 +153,96 @@ async function nvidiaSmi(): Promise<string | null> {
 async function macGpus(): Promise<GpuStat[]> {
   const out = await run('ioreg', ['-r', '-d', '1', '-c', 'IOAccelerator'])
   return (out ? parseIoreg(out) : []).map((g, index) => ({
-    index, name: g.name, temp: null, util: g.util, powerW: null, memUsedMb: g.memUsedMb, memTotalMb: null,
+    index, name: g.name, temp: null, util: g.util, powerW: null, memUsedMb: g.memUsedMb, memTotalMb: null, vendor: 'apple' as const,
   }))
+}
+
+// --- AMD GPUs (Linux, amdgpu sysfs) -------------------------------------
+// Parsers live in ./platform (pure, unit-tested); this gathers the raw files.
+
+/** Cached `lspci -nn` output for AMD model names; undefined = not tried yet. */
+let lspciOut: string | null | undefined
+async function lspciOutput(): Promise<string | null> {
+  if (lspciOut === undefined) lspciOut = await run('lspci', ['-nn'], 2000)
+  return lspciOut
+}
+
+function readOrTrim(path: string): string | null {
+  try { return readFileSync(path, 'utf8').trim() } catch { return null }
+}
+
+async function sampleAmdGpus(): Promise<GpuStat[]> {
+  if (process.platform !== 'linux') return []
+  let cards: string[]
+  try {
+    cards = readdirSync('/sys/class/drm')
+      .filter(c => /^card\d+$/.test(c))
+      .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)))
+  } catch { return [] } // no drm sysfs (container without GPU passthrough etc.)
+
+  const lspci = await lspciOutput()
+  const gpus: GpuStat[] = []
+  for (const card of cards) {
+    const base = `/sys/class/drm/${card}/device`
+    const uevent = readOrTrim(`${base}/uevent`)
+    if (!uevent || !/\bDRIVER=amdgpu\b/.test(uevent)) continue // skip non-AMD devices
+    // PCI address (from the device symlink) for the lspci model name.
+    let pci: string | null = null
+    try { pci = readlinkSync(base).split('/').pop() ?? null } catch { /* naming only */ }
+    const temps: string[] = []
+    try {
+      for (const hw of readdirSync(`${base}/hwmon`)) {
+        for (const f of readdirSync(`${base}/hwmon/${hw}`)) {
+          if (/^temp\d+_input$/.test(f)) {
+            const v = readOrTrim(`${base}/hwmon/${hw}/${f}`)
+            if (v != null) temps.push(v)
+          }
+        }
+      }
+    } catch { /* no hwmon sensors */ }
+    const fig = parseAmdSysfs({
+      busy: readOrTrim(`${base}/gpu_busy_percent`),
+      used: readOrTrim(`${base}/mem_info_vram_used`),
+      total: readOrTrim(`${base}/mem_info_vram_total`),
+      temps,
+      power: readOrTrim(`${base}/current_power1`) ?? readOrTrim(`${base}/power1_average`),
+    })
+    const name = (pci != null && lspci != null ? parseLspciName(lspci, pci) : null) ?? `AMD GPU (${card})`
+    gpus.push({
+      index: gpus.length, name, vendor: 'amd',
+      temp: fig.temp, util: fig.util, powerW: fig.powerW,
+      memUsedMb: fig.memUsedMb, memTotalMb: fig.memTotalMb,
+    })
+  }
+  return gpus
 }
 
 async function sampleGpus(): Promise<{ gpus: GpuStat[]; gpuError: string | null }> {
   const out = await nvidiaSmi()
-  if ((out === null || out.length === 0) && process.platform === 'darwin') return { gpus: await macGpus(), gpuError: null }
-  if (out === null || out.length === 0) return { gpus: [], gpuError: null }
-  const gpus: GpuStat[] = []
-  for (const line of out.split('\n')) {
-    const [index, name, temp, util, power, memUsed, memTotal] = line.split(',').map(s => s.trim())
-    const num = (s: string) => { const n = Number(s); return Number.isFinite(n) ? n : null }
-    gpus.push({
-      index: num(index) ?? 0,
-      name,
-      temp: num(temp),
-      util: num(util),
-      powerW: num(power),
-      memUsedMb: num(memUsed),
-      memTotalMb: num(memTotal),
-    })
+  if (out !== null && out.length > 0) {
+    const gpus: GpuStat[] = []
+    for (const line of out.split('\n')) {
+      const [index, name, temp, util, power, memUsed, memTotal] = line.split(',').map(s => s.trim())
+      const num = (s: string) => { const n = Number(s); return Number.isFinite(n) ? n : null }
+      gpus.push({
+        index: num(index) ?? 0,
+        name,
+        temp: num(temp),
+        util: num(util),
+        powerW: num(power),
+        memUsedMb: num(memUsed),
+        memTotalMb: num(memTotal),
+        vendor: 'nvidia',
+      })
+    }
+    return { gpus, gpuError: null }
   }
-  return { gpus, gpuError: null }
+  if (process.platform === 'darwin') return { gpus: await macGpus(), gpuError: null }
+  if (process.platform === 'linux') {
+    const amd = await sampleAmdGpus()
+    if (amd.length > 0) return { gpus: amd, gpuError: null }
+  }
+  return { gpus: [], gpuError: null }
 }
 
 async function sample(): Promise<HwData> {
@@ -232,6 +285,39 @@ function sharedSample(): Promise<HwData> {
 // --- HTTP wiring -------------------------------------------------------
 const DATA_ENDPOINT = '/plugins/dsh-vitals/data'
 
+/** Plugin config (bundle entry). */
+export interface VitalsConfig {
+  /**
+   * Extra Host headers to accept besides loopback names and IP literals — e.g.
+   * a reverse-proxy domain you serve the dsh web GUI under. Hosts that are IP
+   * literals or `localhost` are always accepted; anything else must be listed
+   * here (DNS-rebinding guard, see hostAllowed).
+   */
+  allowedHosts?: string[]
+}
+
+/**
+ * DNS-rebinding guard for the data route. An attacker page can resolve
+ * attacker.com to 127.0.0.1 so the victim's fetch looks same-origin — but the
+ * Host header still reads attacker.com. Accept only:
+ *   - IP literals (a cross-origin page cannot make the browser send an
+ *     arbitrary IP as Host for its fetch),
+ *   - `localhost` / `*.localhost`,
+ *   - hosts explicitly listed in config.allowedHosts.
+ * Combined with the sec-fetch-site check this closes the rebinding path while
+ * keeping LAN/tailscale-IP access working.
+ */
+function hostAllowed(req: Pick<IncomingMessage, 'headers'>, allowed: readonly string[]): boolean {
+  const raw = req.headers.host
+  if (typeof raw !== 'string' || raw === '') return false
+  let host: string
+  try { host = new URL(`http://${raw}`).hostname } catch { return false }
+  if (host.startsWith('[')) return true // IPv6 literal (URL keeps the brackets)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true // IPv4 literal
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  return allowed.includes(host)
+}
+
 function send(res: ServerResponse, code: number, body: string): void {
   res.writeHead(code, {
     'content-type': 'application/json',
@@ -240,15 +326,17 @@ function send(res: ServerResponse, code: number, body: string): void {
   res.end(body)
 }
 
-export function apply(ctx: Context, _config?: unknown): void {
+export function apply(ctx: Context, config?: VitalsConfig): void {
+  const allowedHosts = Array.isArray(config?.allowedHosts) ? config.allowedHosts : []
   // webServer routes sit outside the /api trust fence, so enforce it here:
-  // reject cross-site (CSRF / tabnabbing) requests and non-GET methods.
+  // reject cross-site (CSRF / tabnabbing) and rebinding Host headers, and
+  // non-GET methods.
   ctx.effect(() => {
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path: DATA_ENDPOINT,
       handler: async (req, res) => {
-        if (req.headers['sec-fetch-site'] === 'cross-site') { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
+        if (req.headers['sec-fetch-site'] === 'cross-site' || !hostAllowed(req, allowedHosts)) { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
         if (req.method !== 'GET' && req.method !== 'HEAD') { send(res, 405, JSON.stringify({ ok: false, error: 'method not allowed' })); return }
         const data = JSON.stringify(await sharedSample())
         if (req.method === 'HEAD') { send(res, 200, ''); return } // headers only, no body

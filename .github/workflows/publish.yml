@@ -35,6 +35,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Typecheck (tsc --noEmit)
+        run: npm run typecheck
+
       - name: Rebuild lib/ (safety net if a commit forgot)
         run: node scripts/build.mjs
 

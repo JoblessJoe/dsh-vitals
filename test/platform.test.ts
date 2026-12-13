@@ -1,7 +1,7 @@
 // Parser checks for the macOS / Windows readers against captured output.
 // Run: node test/platform.test.ts   (Node 22.18+ strips the types itself)
 import assert from 'node:assert/strict'
-import { parseIoreg, parseVmStat, parseWmiTemps, parseStat, pct } from '../src/platform.ts'
+import { parseIoreg, parseVmStat, parseWmiTemps, parseStat, pct, parseAmdSysfs, parseLspciName } from '../src/platform.ts'
 
 const vmStat = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                               10000.
@@ -53,5 +53,27 @@ assert.equal(pct(t1, t1), 0) // no delta (first call / stalled counter)
 assert.equal(pct(t2, t1), 0)
 // all-busy snapshot (idle unchanged) -> 100
 assert.equal(pct(t1, [1100, 55, 345, 8000, 100, 0, 30, 0]), 100)
+
+// --- AMD sysfs (amdgpu) ---------------------------------------------------
+assert.deepEqual(parseAmdSysfs({
+  busy: '37\n', used: '734003200', total: '17166856192',
+  temps: ['45000', '52300'], power: '81500000',
+}), { util: 37, memUsedMb: 700, memTotalMb: 16372, temp: 52.3, powerW: 81.5 }) // 17166856192 B = 16371.59 MB → 16372
+// missing nodes → nulls; garbage → null; hottest sensor wins; out-of-range busy dropped
+assert.deepEqual(parseAmdSysfs({ busy: null, used: null, total: null, temps: [], power: null }),
+  { util: null, memUsedMb: null, memTotalMb: null, temp: null, powerW: null })
+assert.equal(parseAmdSysfs({ busy: '[Not Supported]', used: 'x', total: null, temps: ['999999999'], power: null }).util, null)
+assert.equal(parseAmdSysfs({ busy: null, used: null, total: null, temps: ['12000', '45000'], power: null }).temp, 45)
+
+// --- lspci model naming (AMD cards) ---------------------------------------
+const lspci = `00:02.0 VGA compatible controller [0300]: Intel Corporation Ald Lake-S [UHD Graphics 730] [8086:4692]
+01:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800/6800 XT / 6900 XTX] [1002:73bf]
+01:00.1 Audio device [0403]: Advanced Micro Devices, Inc. [AMD/ATI] Device [1002:ab28]
+`
+assert.equal(parseLspciName(lspci, '0000:01:00.0'), 'Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800/6800 XT / 6900 XTX]')
+assert.equal(parseLspciName(lspci, '01:00.0'), 'Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800/6800 XT / 6900 XTX]')
+assert.equal(parseLspciName(lspci, '00:02.0'), 'Intel Corporation Ald Lake-S [UHD Graphics 730]')
+assert.equal(parseLspciName(lspci, '03:00.0'), null) // not present
+assert.equal(parseLspciName('', '01:00.0'), null)
 
 console.log('platform parsers ok')

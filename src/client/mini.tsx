@@ -4,9 +4,10 @@
 // Uses the theme's own text colour (the header is not always dark) and only
 // the bar fills carry the btop palette.
 
-import type { ReactNode, CSSProperties, MouseEvent } from 'react'
+import type { ReactNode, CSSProperties } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import { useHardwareData } from './body'
+import { useHardwareData } from './store'
+import { useGpuNames } from './names'
 
 const ok = '#3fb950', warn = '#d29922', bad = '#f85149'
 const color = (pct: number): string => (pct >= 85 ? bad : pct >= 60 ? warn : ok)
@@ -35,30 +36,43 @@ function Cell({ label, pct }: { label: string; pct: number }): ReactNode {
   )
 }
 
-// ponytail: the header only hands `selectView` to its own tab strip, not to
-// utilities, so we press the Hardware tab button by its label. Breaks if dsh
-// renames role="tab"; switch to a real API if ui-conversation ever exposes one.
-function openHardwareTab(e: MouseEvent<HTMLElement>, label: string): void {
-  const header = e.currentTarget.closest('header')
-  const tabs = header?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []
-  for (const tab of tabs) if (tab.textContent?.trim() === label) { tab.click(); return }
+// ponytail: the utilities slot contract (ui-conversation contract/slots.ts,
+// ConversationHeaderActionOwnerProps) deliberately hands entries no owner
+// values — there is no public selectView for them (checked 2026-12-13 against
+// the monorepo). So we press the Hardware tab button by its label. The tab
+// strip renders every registered view whenever no plugin registers
+// 'conversation.session.header.views.actions' entries (the More menu only
+// exists then), so a document-wide [role="tab"] search is enough in practice.
+// Breaks if dsh renames role="tab"; the real fix is an upstream selectView
+// prop on the utilities slot. Never throw from the click handler.
+function openHardwareTab(label: string): void {
+  try {
+    for (const tab of document.querySelectorAll<HTMLButtonElement>('[role="tab"]')) {
+      if (tab.textContent?.trim() === label) { tab.click(); return }
+    }
+  } catch { /* button simply does nothing this render */ }
 }
 
 export function HeaderVitals({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
-  const { data, cpuPct } = useHardwareData()
+  const { data, history } = useHardwareData()
+  const names = useGpuNames()
   if (!data) return null
 
+  const cpuPct = history.at(-1) ?? 0
   const multi = data.gpus.length > 1
   const tip = [
     `CPU ${Math.round(cpuPct)}%${data.temp.overall == null ? '' : ` · ${Math.round(data.temp.overall)}°C`}`,
     `${t('section.mem')} ${Math.round(data.mem.usedPct)}%`,
-    ...data.gpus.map(g => `GPU ${g.index} ${g.name}: ${g.util ?? '—'}%${g.temp == null ? '' : ` · ${Math.round(g.temp)}°C`}`
-      + (g.memUsedMb == null || g.memTotalMb == null ? '' : ` · ${Math.round(g.memUsedMb)} / ${Math.round(g.memTotalMb)} MB`)),
+    ...data.gpus.map(g => {
+      const nick = names[String(g.index)]
+      return `GPU ${g.index}${nick ? ` ${nick}` : ''} ${g.name}: ${g.util ?? '—'}%${g.temp == null ? '' : ` · ${Math.round(g.temp)}°C`}`
+        + (g.memUsedMb == null || g.memTotalMb == null ? '' : ` · ${Math.round(g.memUsedMb)} / ${Math.round(g.memTotalMb)} MB`)
+    }),
     t('mini.open'),
   ].join('\n')
 
   return (
-    <button type="button" style={S.button} title={tip} aria-label={t('mini.open')} onClick={e => { openHardwareTab(e, t('tab.title')) }}>
+    <button type="button" style={S.button} title={tip} aria-label={t('mini.open')} onClick={() => { openHardwareTab(t('tab.title')) }}>
       <Cell label="CPU" pct={cpuPct} />
       {data.gpus.map(g => <Cell key={g.index} label={multi ? `GPU${g.index}` : 'GPU'} pct={g.util ?? 0} />)}
     </button>

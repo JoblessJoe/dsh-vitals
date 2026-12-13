@@ -32,7 +32,7 @@ No restart needed (the web profile reloads live). Reload the browser tab: CPU an
 
 - **CPU** — overall utilisation, a live 60s sparkline, highest temperature reading, and per-core load (every physical core, any count) — with per-thermal-zone detail when there's more than one sensor
 - **Memory** — used / available / total with utilisation %
-- **GPUs** — one card each: name, temperature, utilisation, power draw, and VRAM (used / total)
+- **GPUs** — one card each: name, temperature, utilisation, power draw, and VRAM (used / total) — plus your own **nickname** per card ("top PCIe slot", "render card", …), click the `+ rename` chip to set it; nicknames persist in your browser and show up in the mini widget's tooltip too
 
 Data is sampled host-side on every poll (~0.5 s) and rendered live.
 
@@ -67,6 +67,7 @@ Reports from real Macs and Windows machines are very welcome.
 | Memory | `/proc/meminfo` | `vm_stat` (counts cache as available, like Activity Monitor) | `os.freemem()` |
 | CPU temperature | `/sys/class/thermal` | hidden (needs root) | WMI thermal zones, when the board exposes them (often needs dsh running as admin) |
 | NVIDIA GPUs | `nvidia-smi` | `nvidia-smi` | `nvidia-smi.exe` (PATH or `NVSMI` folder) |
+| AMD GPUs | amdgpu sysfs (busy %, VRAM, hottest sensor, power) + `lspci` model name | — | — |
 | Apple / other GPUs | — | `ioreg` utilisation + memory in use | — |
 
 Everything degrades gracefully: a missing source hides that panel or shows a
@@ -112,16 +113,29 @@ node scripts/build.mjs     # emits lib/index.js + lib/client.js
 
 ## Configuration
 
-None. The plugin reads whatever the host exposes; there is no config surface.
+One optional key, for reverse-proxy setups only:
+
+```jsonc
+// dsh profile config / bundle entry for dsh-vitals
+{ "allowedHosts": ["dsh.example.com"] }
+```
+
+The data route only answers requests whose `Host` header is a loopback name
+(`localhost`), an IP literal, or a host listed in `allowedHosts` — this blocks
+DNS-rebinding probes. If you normally open the web GUI at `127.0.0.1:3080` or a
+LAN/tailscale IP, you need **no** configuration. Everything else (GPU
+nicknames, poll behaviour) is zero-config.
 
 ## Security
 
 The data route sits outside the dsh web server's `/api` trust fence, so it
 enforces that fence itself: `Sec-Fetch-Site: cross-site` requests are rejected
-(403) and only `GET`/`HEAD` are served (405 otherwise). All sources are read-only.
+(403), the `Host` header must be loopback/IP-literal/allowlisted (403
+otherwise — see [Configuration](#configuration)), and only `GET`/`HEAD` are
+served (405 otherwise). All sources are read-only.
 
 ## License
 
 MIT
 
-> **中文简介** · DeepSeek Harness (dsh) Web 界面插件：像 btop 一样实时显示硬件负载，无需离开聊天。会话标题栏有迷你小组件，Chat / Trajectory 旁边有完整的 Hardware 标签页：CPU 总负载和每核负载、内存、温度，以及每块 GPU 的温度、负载、功耗和显存。支持 Linux、macOS、Windows，零运行时依赖，无需配置。<br>安装：`npx @deepseek-ai/dsh plugin --profile web add dsh-vitals`（web 配置实时加载，无需重启）
+> **中文简介** · DeepSeek Harness (dsh) Web 界面插件：像 btop 一样实时显示硬件负载，无需离开聊天。会话标题栏有迷你小组件，Chat / Trajectory 旁边有完整的 Hardware 标签页：CPU 总负载和每核负载、内存、温度，以及每块 GPU 的温度、负载、功耗和显存（GPU 可自定义命名）。支持 Linux（NVIDIA + AMD）、macOS、Windows，零运行时依赖，默认无需配置。<br>安装：`npx @deepseek-ai/dsh plugin --profile web add dsh-vitals`（web 配置实时加载，无需重启）

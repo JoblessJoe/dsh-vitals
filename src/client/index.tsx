@@ -3,6 +3,8 @@
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+// Carries the Context augmentation that types `ctx.slots` (SlotRegistry).
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { en, zh } from './locales'
 import { HardwareBody } from './body'
@@ -14,7 +16,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       | 'tab.title'
       | 'section.cpu' | 'section.mem' | 'section.temp' | 'section.gpu'
       | 'cpu.overall' | 'cpu.cores' | 'mem.used' | 'temp.max'
-      | 'gpu.none' | 'gpu.util' | 'gpu.power' | 'gpu.mem' | 'gpu.temp'
+      | 'gpu.none' | 'gpu.util' | 'gpu.power' | 'gpu.mem' | 'gpu.temp' | 'gpu.rename'
       | 'loading' | 'error' | 'stale' | 'retry' | 'mini.open'
   }
 }
