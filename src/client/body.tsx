@@ -228,8 +228,24 @@ export function HardwareBody({ t }: PropsLocale<'hardwareMonitor'>): ReactNode {
   }
 
   const { cpu, mem, temp, gpus } = data
+  // Host-side sampling problems (gpuError, per-subsystem errors) arrive inside
+  // an otherwise-200 payload — surface them instead of showing a silent panel.
+  const problems = [
+    ...(data.gpuError ? [data.gpuError] : []),
+    ...data.errors,
+  ]
   return (
     <div style={S.root}>
+      {err && (
+        <div style={S.box}>
+          <span style={{ ...S.dim, color: C.warn }}>{t('stale')}：{err}</span>
+        </div>
+      )}
+      {problems.length > 0 && (
+        <div style={S.box}>
+          <span style={{ ...S.dim, color: C.warn }}>{problems.join(' · ')}</span>
+        </div>
+      )}
       {/* CPU */}
       <div style={S.box}>
         <div style={S.head}>

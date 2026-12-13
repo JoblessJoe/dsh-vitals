@@ -15,7 +15,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       | 'section.cpu' | 'section.mem' | 'section.temp' | 'section.gpu'
       | 'cpu.overall' | 'cpu.cores' | 'mem.used' | 'temp.max'
       | 'gpu.none' | 'gpu.util' | 'gpu.power' | 'gpu.mem' | 'gpu.temp'
-      | 'loading' | 'error' | 'retry' | 'mini.open'
+      | 'loading' | 'error' | 'stale' | 'retry' | 'mini.open'
   }
 }
 

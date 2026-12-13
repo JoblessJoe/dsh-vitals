@@ -19,6 +19,7 @@ export const zh = {
   'gpu.temp': '温度',
   'loading': '读取中…',
   'error': '读取失败',
+  'stale': '读取失败 — 显示上次数据',
   'retry': '重试',
   'mini.open': '打开硬件监控',
 } satisfies Record<string, string>
@@ -41,6 +42,7 @@ export const en = {
   'gpu.temp': 'Temp',
   'loading': 'Loading…',
   'error': 'Read failed',
+  'stale': 'read failed — showing last data',
   'retry': 'Retry',
   'mini.open': 'Open hardware monitor',
 } satisfies typeof zh
