@@ -1,67 +1,33 @@
 // dsh-vitals — host half.
 //
 // Registers a GET-only route on the dsh web server that reports live hardware
-// load, polled by the client tab at ~1s. Reads /proc and /sys (no privileged
-// access) and, when present, `nvidia-smi` for per-GPU figures. The CPU sampler
-// keeps the previous /proc/stat sample in memory so each poll returns deltas.
-// macOS and Windows go through node:os plus the readers in ./platform.
+// load, polled by the client views (shared store, see src/client/store.ts).
+// Reads /proc and /sys (no privileged access) and, when present, `nvidia-smi`
+// or the amdgpu sysfs nodes for per-GPU figures. The CPU sampler keeps the
+// previous /proc/stat sample in memory so each poll returns deltas. macOS and
+// Windows go through node:os plus the readers in ./platform.
 //
 // This file only touches the ctx API + Node builtins — no dsh runtime packages.
 
-import { readdirSync, readFileSync } from 'node:fs'
+import { readlinkSync, readdirSync, readFileSync } from 'node:fs'
 import { cpus, freemem, totalmem } from 'node:os'
-import type { ServerResponse } from 'node:http'
-import { NVIDIA_SMI, parseIoreg, parseVmStat, run, windowsTemps } from './platform'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { NVIDIA_SMI, parseAmdSysfs, parseIoreg, parseLspciName, parseStat, parseVmStat, pct, run, windowsTemps, type StatSample } from './platform'
+import type { CpuStat, GpuStat, HwData, MemStat, TempStat } from './wire'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only imports carry the webServer Context merge; erased at build.
 import type {} from '@deepseek-ai/dsh-host-webserver'
 
 export const inject = ['webServer']
 
-// --- wire types (mirrored by the client) -------------------------------
-export interface CpuStat { total: number; cores: number[]; model: string | null }
-export interface MemStat { totalKb: number; availKb: number; usedKb: number; usedPct: number }
-export interface TempStat { overall: number | null; zones: { name: string; temp: number }[] }
-export interface GpuStat {
-  index: number; name: string; temp: number | null; util: number | null
-  powerW: number | null; memUsedMb: number | null; memTotalMb: number | null
-}
-export interface HwData {
-  ok: true
-  ts: number
-  cpu: CpuStat
-  mem: MemStat
-  temp: TempStat
-  gpus: GpuStat[]
-  gpuError: string | null
-  errors: string[]
-}
+// Wire types live in ./wire (shared with the client so they cannot drift).
+export type { CpuStat, GpuStat, HwData, MemStat, TempStat } from './wire'
 
 // --- /proc parsing -----------------------------------------------------
-// A /proc/stat "cpu" line: cpu user nice system idle iowait irq softirq steal ...
-// Jiffies are already absolute since boot; load = 1 - dIdle/dTotal across all fields.
-interface StatSample { cores: number[][] } // [core][user,nice,system,idle,iowait,irq,softirq,steal]
-
-function parseStat(raw: string): StatSample {
-  const cores: number[][] = []
-  for (const line of raw.split('\n')) {
-    if (!line.startsWith('cpu')) break
-    const f = line.trim().split(/\s+/).slice(1).map(Number)
-    if (f.some(Number.isNaN)) continue
-    cores.push(f)
-  }
-  return { cores }
-}
-
-function pct(prev: number[], now: number[]): number {
-  const dTotal = now.reduce((a, b, i) => a + (b - (prev[i] ?? b)), 0)
-  const idle = (now[3] ?? 0) - (prev[3] ?? now[3] ?? 0)
-  if (dTotal <= 0) return 0
-  return Math.max(0, Math.min(100, (1 - idle / dTotal) * 100))
-}
+// parseStat/pct live in ./platform (pure, unit-tested).
 
 let prevStat: StatSample | null = null
-let prevCpuTimes: { total: number[]; idle: number[] } | null = null
+let prevCpuTimes: { total: number[][]; idle: number[] } | null = null
 let cpuModel: string | null = null
 
 /** CPU model string; Linux /proc/cpuinfo, else node:os. */
@@ -92,6 +58,9 @@ function corePct(prev: number[] | undefined, now: number[]): number {
 function sampleCpu(): CpuStat {
   try {
     const now = parseStat(readFileSync('/proc/stat', 'utf8'))
+    // Readable /proc/stat with no cpu lines (odd kernel/container setup) would
+    // silently yield nothing — fall through to the node:os path instead.
+    if (now.cores.length === 0) throw new Error('empty /proc/stat')
     const total = pct(prevStat?.cores[0] ?? now.cores[0], now.cores[0])
     const cores = now.cores.slice(1).map((c, i) => pct(prevStat?.cores[i + 1] ?? c, c))
     prevStat = now
@@ -120,7 +89,10 @@ async function sampleMem(): Promise<MemStat> {
       if (m) g[m[1]] = Number(m[2])
     }
     totalKb = g.MemTotal ?? null
-    availKb = g.MemAvailable ?? (g.MemFree ?? 0) + (g.Buffers ?? 0) + (g.Cached ?? 0)
+    // MemAvailable is the right figure; the fallback is the classic free+buffers+cached
+    // estimate — but only when MemFree is actually present (a missing MemAvailable
+    // with missing MemFree would otherwise report avail=0, i.e. 100% used).
+    availKb = g.MemAvailable ?? (g.MemFree != null ? g.MemFree + (g.Buffers ?? 0) + (g.Cached ?? 0) : null)
   } catch {
     // Windows' freemem() is already "available"; macOS needs vm_stat (see platform.ts).
     const mac = process.platform === 'darwin' ? parseVmStat((await run('vm_stat', [])) ?? '') : null
@@ -165,12 +137,21 @@ const SMI_ARGS = [
   '--format=csv,noheader,nounits',
 ]
 let smiPath: string | null = null // the candidate that last worked
+// Negative cache: on machines without nvidia-smi every poll would spawn a
+// process that fails instantly (ENOENT). After a failure, skip the probe for
+// this long — GPU stats appear within 30 s of a driver install instead.
+let smiFailedUntil = 0
 
 async function nvidiaSmi(): Promise<string | null> {
-  for (const cmd of smiPath ? [smiPath] : NVIDIA_SMI) {
+  if (Date.now() < smiFailedUntil) return null
+  // Prefer the candidate that last worked, but still fall through to the rest
+  // if it died (driver update, PATH change) instead of latching onto a dead path.
+  const candidates = smiPath ? [smiPath, ...NVIDIA_SMI.filter(c => c !== smiPath)] : NVIDIA_SMI
+  for (const cmd of candidates) {
     const out = await run(cmd, SMI_ARGS, 800)
-    if (out !== null) { smiPath = cmd; return out.trim() }
+    if (out !== null) { smiPath = cmd; smiFailedUntil = 0; return out.trim() }
   }
+  smiFailedUntil = Date.now() + 30_000
   return null
 }
 
@@ -178,29 +159,96 @@ async function nvidiaSmi(): Promise<string | null> {
 async function macGpus(): Promise<GpuStat[]> {
   const out = await run('ioreg', ['-r', '-d', '1', '-c', 'IOAccelerator'])
   return (out ? parseIoreg(out) : []).map((g, index) => ({
-    index, name: g.name, temp: null, util: g.util, powerW: null, memUsedMb: g.memUsedMb, memTotalMb: null,
+    index, name: g.name, temp: null, util: g.util, powerW: null, memUsedMb: g.memUsedMb, memTotalMb: null, vendor: 'apple' as const,
   }))
+}
+
+// --- AMD GPUs (Linux, amdgpu sysfs) -------------------------------------
+// Parsers live in ./platform (pure, unit-tested); this gathers the raw files.
+
+/** Cached `lspci -nn` output for AMD model names; undefined = not tried yet. */
+let lspciOut: string | null | undefined
+async function lspciOutput(): Promise<string | null> {
+  if (lspciOut === undefined) lspciOut = await run('lspci', ['-nn'], 2000)
+  return lspciOut
+}
+
+function readOrTrim(path: string): string | null {
+  try { return readFileSync(path, 'utf8').trim() } catch { return null }
+}
+
+async function sampleAmdGpus(): Promise<GpuStat[]> {
+  if (process.platform !== 'linux') return []
+  let cards: string[]
+  try {
+    cards = readdirSync('/sys/class/drm')
+      .filter(c => /^card\d+$/.test(c))
+      .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)))
+  } catch { return [] } // no drm sysfs (container without GPU passthrough etc.)
+
+  const lspci = await lspciOutput()
+  const gpus: GpuStat[] = []
+  for (const card of cards) {
+    const base = `/sys/class/drm/${card}/device`
+    const uevent = readOrTrim(`${base}/uevent`)
+    if (!uevent || !/\bDRIVER=amdgpu\b/.test(uevent)) continue // skip non-AMD devices
+    // PCI address (from the device symlink) for the lspci model name.
+    let pci: string | null = null
+    try { pci = readlinkSync(base).split('/').pop() ?? null } catch { /* naming only */ }
+    const temps: string[] = []
+    try {
+      for (const hw of readdirSync(`${base}/hwmon`)) {
+        for (const f of readdirSync(`${base}/hwmon/${hw}`)) {
+          if (/^temp\d+_input$/.test(f)) {
+            const v = readOrTrim(`${base}/hwmon/${hw}/${f}`)
+            if (v != null) temps.push(v)
+          }
+        }
+      }
+    } catch { /* no hwmon sensors */ }
+    const fig = parseAmdSysfs({
+      busy: readOrTrim(`${base}/gpu_busy_percent`),
+      used: readOrTrim(`${base}/mem_info_vram_used`),
+      total: readOrTrim(`${base}/mem_info_vram_total`),
+      temps,
+      power: readOrTrim(`${base}/current_power1`) ?? readOrTrim(`${base}/power1_average`),
+    })
+    const name = (pci != null && lspci != null ? parseLspciName(lspci, pci) : null) ?? `AMD GPU (${card})`
+    gpus.push({
+      index: gpus.length, name, vendor: 'amd',
+      temp: fig.temp, util: fig.util, powerW: fig.powerW,
+      memUsedMb: fig.memUsedMb, memTotalMb: fig.memTotalMb,
+    })
+  }
+  return gpus
 }
 
 async function sampleGpus(): Promise<{ gpus: GpuStat[]; gpuError: string | null }> {
   const out = await nvidiaSmi()
-  if ((out === null || out.length === 0) && process.platform === 'darwin') return { gpus: await macGpus(), gpuError: null }
-  if (out === null || out.length === 0) return { gpus: [], gpuError: null }
-  const gpus: GpuStat[] = []
-  for (const line of out.split('\n')) {
-    const [index, name, temp, util, power, memUsed, memTotal] = line.split(',').map(s => s.trim())
-    const num = (s: string) => { const n = Number(s); return Number.isFinite(n) ? n : null }
-    gpus.push({
-      index: num(index) ?? 0,
-      name,
-      temp: num(temp),
-      util: num(util),
-      powerW: num(power),
-      memUsedMb: num(memUsed),
-      memTotalMb: num(memTotal),
-    })
+  if (out !== null && out.length > 0) {
+    const gpus: GpuStat[] = []
+    for (const line of out.split('\n')) {
+      const [index, name, temp, util, power, memUsed, memTotal] = line.split(',').map(s => s.trim())
+      const num = (s: string) => { const n = Number(s); return Number.isFinite(n) ? n : null }
+      gpus.push({
+        index: num(index) ?? 0,
+        name,
+        temp: num(temp),
+        util: num(util),
+        powerW: num(power),
+        memUsedMb: num(memUsed),
+        memTotalMb: num(memTotal),
+        vendor: 'nvidia',
+      })
+    }
+    return { gpus, gpuError: null }
   }
-  return { gpus, gpuError: null }
+  if (process.platform === 'darwin') return { gpus: await macGpus(), gpuError: null }
+  if (process.platform === 'linux') {
+    const amd = await sampleAmdGpus()
+    if (amd.length > 0) return { gpus: amd, gpuError: null }
+  }
+  return { gpus: [], gpuError: null }
 }
 
 async function sample(): Promise<HwData> {
@@ -226,16 +274,55 @@ async function sample(): Promise<HwData> {
 
 // Every open view polls every 0.5 s (the header widget in each mounted
 // session plus the Hardware tab). Share one in-flight/recent sample so N
-// viewers cost one read and the CPU deltas span a real interval.
+// viewers cost one read and the CPU deltas span a real interval. The in-flight
+// promise is served to everyone until it settles AND the TTL has passed since
+// it settled — a slow sample (nvidia-smi can take up to its 800 ms timeout)
+// must not spawn a second overlapping sampler.
 const SAMPLE_TTL_MS = 400
-let last: { at: number; data: Promise<HwData> } | null = null
+let last: { at: number; data: Promise<HwData>; done: boolean } | null = null
 function sharedSample(): Promise<HwData> {
-  if (!last || Date.now() - last.at > SAMPLE_TTL_MS) last = { at: Date.now(), data: sample() }
-  return last.data
+  if (last && (!last.done || Date.now() - last.at <= SAMPLE_TTL_MS)) return last.data
+  const entry: { at: number; data: Promise<HwData>; done: boolean } = { at: Date.now(), data: null as unknown as Promise<HwData>, done: false }
+  entry.data = sample().finally(() => { entry.done = true; entry.at = Date.now() })
+  last = entry
+  return entry.data
 }
 
 // --- HTTP wiring -------------------------------------------------------
 const DATA_ENDPOINT = '/plugins/dsh-vitals/data'
+
+/** Plugin config (bundle entry). */
+export interface VitalsConfig {
+  /**
+   * Extra Host headers to accept besides loopback names and IP literals — e.g.
+   * a reverse-proxy domain you serve the dsh web GUI under. Hosts that are IP
+   * literals or `localhost` are always accepted; anything else must be listed
+   * here (DNS-rebinding guard, see hostAllowed).
+   */
+  allowedHosts?: string[]
+}
+
+/**
+ * DNS-rebinding guard for the data route. An attacker page can resolve
+ * attacker.com to 127.0.0.1 so the victim's fetch looks same-origin — but the
+ * Host header still reads attacker.com. Accept only:
+ *   - IP literals (a cross-origin page cannot make the browser send an
+ *     arbitrary IP as Host for its fetch),
+ *   - `localhost` / `*.localhost`,
+ *   - hosts explicitly listed in config.allowedHosts.
+ * Combined with the sec-fetch-site check this closes the rebinding path while
+ * keeping LAN/tailscale-IP access working.
+ */
+function hostAllowed(req: Pick<IncomingMessage, 'headers'>, allowed: readonly string[]): boolean {
+  const raw = req.headers.host
+  if (typeof raw !== 'string' || raw === '') return false
+  let host: string
+  try { host = new URL(`http://${raw}`).hostname } catch { return false }
+  if (host.startsWith('[')) return true // IPv6 literal (URL keeps the brackets)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true // IPv4 literal
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  return allowed.includes(host)
+}
 
 function send(res: ServerResponse, code: number, body: string): void {
   res.writeHead(code, {
@@ -245,18 +332,29 @@ function send(res: ServerResponse, code: number, body: string): void {
   res.end(body)
 }
 
-export function apply(ctx: Context, _config?: unknown): void {
+export function apply(ctx: Context, config?: VitalsConfig): void {
+  const allowedHosts = Array.isArray(config?.allowedHosts) ? config.allowedHosts : []
   // webServer routes sit outside the /api trust fence, so enforce it here:
-  // reject cross-site (CSRF / tabnabbing) requests and non-GET methods.
+  // reject cross-site (CSRF / tabnabbing) and rebinding Host headers, and
+  // non-GET methods.
   ctx.effect(() => {
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path: DATA_ENDPOINT,
       handler: async (req, res) => {
-        if (req.headers['sec-fetch-site'] === 'cross-site') { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
+        if (req.headers['sec-fetch-site'] === 'cross-site' || !hostAllowed(req, allowedHosts)) { send(res, 403, JSON.stringify({ ok: false, error: 'forbidden' })); return }
         if (req.method !== 'GET' && req.method !== 'HEAD') { send(res, 405, JSON.stringify({ ok: false, error: 'method not allowed' })); return }
-        const data = await sharedSample()
-        send(res, 200, JSON.stringify(data))
+        let body: string
+        try {
+          body = JSON.stringify(await sharedSample())
+        } catch (e) {
+          // sample() guards every subsystem, but a rejection must still answer
+          // the request — an unanswered async handler would hang the connection.
+          send(res, 500, JSON.stringify({ ok: false, error: (e as Error).message }))
+          return
+        }
+        if (req.method === 'HEAD') { send(res, 200, ''); return } // headers only, no body
+        send(res, 200, body)
       },
     })
     return () => { dispose() }
