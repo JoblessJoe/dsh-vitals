@@ -148,10 +148,13 @@ async function nvidiaSmi(): Promise<string | null> {
   // if it died (driver update, PATH change) instead of latching onto a dead path.
   const candidates = smiPath ? [smiPath, ...NVIDIA_SMI.filter(c => c !== smiPath)] : NVIDIA_SMI
   for (const cmd of candidates) {
-    const out = await run(cmd, SMI_ARGS, 800)
+    // Generous timeout: nvidia-smi stalls for seconds while a model unloads.
+    const out = await run(cmd, SMI_ARGS, smiPath ? 4000 : 800)
     if (out !== null) { smiPath = cmd; smiFailedUntil = 0; return out.trim() }
   }
-  smiFailedUntil = Date.now() + 30_000
+  // Only negative-cache boxes where it never worked; a known-good smi that
+  // hiccups (model unload) is retried on the next poll.
+  if (!smiPath) smiFailedUntil = Date.now() + 30_000
   return null
 }
 
@@ -223,8 +226,15 @@ async function sampleAmdGpus(): Promise<GpuStat[]> {
   return gpus
 }
 
+// Last good nvidia reading, served briefly if smi fails transiently.
+let lastNvidia: { at: number; gpus: GpuStat[] } | null = null
+const NVIDIA_STALE_MS = 15_000
+
 async function sampleGpus(): Promise<{ gpus: GpuStat[]; gpuError: string | null }> {
   const out = await nvidiaSmi()
+  if (out === null && smiPath && lastNvidia && Date.now() - lastNvidia.at < NVIDIA_STALE_MS) {
+    return { gpus: lastNvidia.gpus, gpuError: null }
+  }
   if (out !== null && out.length > 0) {
     const gpus: GpuStat[] = []
     for (const line of out.split('\n')) {
@@ -241,6 +251,7 @@ async function sampleGpus(): Promise<{ gpus: GpuStat[]; gpuError: string | null 
         vendor: 'nvidia',
       })
     }
+    lastNvidia = { at: Date.now(), gpus }
     return { gpus, gpuError: null }
   }
   if (process.platform === 'darwin') return { gpus: await macGpus(), gpuError: null }
