@@ -1,5 +1,5 @@
 // Wire types for the /plugins/dsh-vitals/data payload, shared by the host
-// sampler (src/index.ts) and the client views (src/client/*). Single source of
+// sampler (src/host/sampling/sample.ts) and the client views (src/client/*). Single source of
 // truth: both sides import from here, so the contract cannot drift silently.
 // Type-only — erased in both bundles, no runtime footprint.
 

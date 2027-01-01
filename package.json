@@ -93,7 +93,7 @@
     "build": "node scripts/build.mjs",
     "prepublishOnly": "node scripts/build.mjs",
     "release": "git pull origin main && npm publish",
-    "test": "node scripts/build.mjs && node test/platform.test.ts && node test/host.test.ts && node test/client.test.ts",
+    "test": "node scripts/build.mjs && node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

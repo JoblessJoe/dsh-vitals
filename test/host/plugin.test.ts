@@ -29,7 +29,7 @@ function req(url: string, opts: { method?: string; headers?: Record<string, stri
 
 async function bootServer(config?: unknown): Promise<{ port: number; path: string; close: () => Promise<void> }> {
   // @ts-expect-error built bundle ships no type declarations
-  const { apply } = await import('../lib/index.js')
+  const { apply } = await import('../../lib/index.js')
   const routes: Route[] = []
   const ctx = {
     effect: (fn: () => unknown) => { fn(); return { dispose() {} } },
@@ -135,7 +135,7 @@ async function bootServer(config?: unknown): Promise<{ port: number; path: strin
   const routes: Route[] = []
   let disposeRoute: (() => void) | null = null
   // @ts-expect-error built bundle ships no type declarations
-  const { apply } = await import('../lib/index.js')
+  const { apply } = await import('../../lib/index.js')
   apply({
     effect: (fn: () => unknown) => { const d = fn(); disposeRoute = d as () => void; return { dispose: d as () => void } },
     webServer: { register(route: Route) { routes.push(route); return () => { routes.splice(routes.indexOf(route), 1) } } },

@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode, CSSProperties } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
-import type { GpuStat, HwData } from '../wire'
+import type { GpuStat, HwData } from '../shared/wire'
 import { useHardwareData, retryHardware } from './store'
 import { useGpuNames, setGpuName } from './names'
 

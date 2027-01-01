@@ -7,7 +7,7 @@
 // view is mounted, and the smoothing history is computed once here.
 
 import { useSyncExternalStore } from 'react'
-import type { HwData } from '../wire'
+import type { HwData } from '../shared/wire'
 
 const DATA_URL = '/plugins/dsh-vitals/data'
 const HISTORY = 120
