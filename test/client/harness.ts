@@ -96,7 +96,7 @@ export async function boot(): Promise<Harness> {
       apply: (ctx: unknown) => void
       inject: string[]
     }
-    assert.deepEqual([...mod.inject], ['slots', 'locale'], 'plugin declares slots+locale inject')
+    assert.deepEqual([...mod.inject], ['slots', 'locale', 'remote', 'remote:pluginManager'], 'plugin declares slots+locale (+ update-card remote) inject')
 
     // Locale: register both dictionaries; bind returns a resolver. The plugin
     // registers { zh, en }; resolve zh (the source-of-truth dictionary).

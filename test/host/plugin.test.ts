@@ -33,6 +33,7 @@ async function bootServer(config?: unknown): Promise<{ port: number; path: strin
   const routes: Route[] = []
   const ctx = {
     effect: (fn: () => unknown) => { fn(); return { dispose() {} } },
+    inject: () => {}, // update-kit restart route needs the connection service; not under test here
     webServer: {
       register(route: Route) { routes.push(route); return () => { routes.splice(routes.indexOf(route), 1) } },
     },
