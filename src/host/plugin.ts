@@ -13,10 +13,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { VitalsConfig } from './config'
 import { DATA_ENDPOINT, createDataHandler } from './route/data-handler'
+import { registerUpdateHost } from 'dsh-update-kit/host'
 
 export const inject = ['webServer']
 
 export function apply(ctx: Context, config?: VitalsConfig): void {
+  ctx.effect(() => registerUpdateHost(ctx), 'dsh-vitals: update restart route')
   const allowedHosts = Array.isArray(config?.allowedHosts) ? config.allowedHosts : []
   ctx.effect(() => {
     const dispose = ctx.webServer.register({

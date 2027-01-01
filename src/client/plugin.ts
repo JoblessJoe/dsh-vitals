@@ -10,13 +10,15 @@ import { en, zh } from './locales'
 import type {} from './locale-types'
 import { HardwareBody } from './views/hardware-body'
 import { HeaderVitals } from './views/header-vitals'
+import { registerUpdateNotice } from 'dsh-update-kit'
 
 /** This plugin's identity: the view id and the header-utility id. */
 const HARDWARE_ID = 'dsh-vitals'
 
-export const inject = ['slots', 'locale']
+export const inject = ['slots', 'locale', 'remote', 'remote:pluginManager']
 
 export function apply(ctx: ClientContext): void {
+  ctx.effect(() => registerUpdateNotice(ctx, 'dsh-vitals'), 'dsh-vitals: update notice')
   const t = ctx.locale.bind('hardwareMonitor')
 
   ctx.effect(() => ctx.locale.register('hardwareMonitor', { zh, en }), 'dsh-vitals: dictionaries')
