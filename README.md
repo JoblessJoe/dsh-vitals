@@ -110,6 +110,18 @@ node scripts/build.mjs     # emits lib/index.js + lib/client.js
 ```
 
 `package.json` declares a `build` script, so `pnpm build` works too.
+`lib/` is committed build output; rebuild it (`npm run build`) whenever `src/`
+changes. `npm test` rebuilds, then runs every `test/**/*.test.ts`.
+
+### Source layout
+
+```
+src/index.ts          host bundle entry (re-exports host/plugin)
+src/host/             route/ (HTTP guards) · sampling/ · cpu/ · mem/ · temp/ · gpu/
+src/client/           index.tsx entry · plugin.ts · store/ · names/ · theme/ · components/ · views/ · locales/
+src/shared/wire.ts    payload types shared by host and client
+test/                 mirrors src/ (host/, client/ with a shared harness.ts)
+```
 
 ## Configuration
 
